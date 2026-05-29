@@ -9,7 +9,7 @@ use crate::models::{ProviderId, SessionMessage, SessionMeta, SessionSource};
 use crate::providers::codex::collect_files;
 use crate::providers::{ScanContext, expect_file_source};
 use crate::storage::Store;
-use crate::utils::{parse_timestamp_to_ms, path_basename, truncate_summary};
+use crate::utils::{extract_text, parse_timestamp_to_ms, path_basename, truncate_summary};
 
 pub fn opencode_base_dir(store: &Store) -> String {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
@@ -25,14 +25,21 @@ pub fn opencode_storage_dir(store: &Store) -> String {
     store.join_path(&opencode_base_dir(store), "storage")
 }
 
-fn opencode_db_path(store: &Store) -> String {
-    store.join_path(&opencode_base_dir(store), "opencode.db")
+#[derive(Debug, Clone)]
+struct OpenCodePaths {
+    storage_dir: String,
+    db_path: String,
 }
 
 pub fn scan_sessions(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let json_sessions = scan_sessions_json(ctx);
-    let sqlite_sessions = scan_sessions_sqlite(ctx);
-    merge_sqlite_precedence(sqlite_sessions, json_sessions)
+    let mut sessions = Vec::new();
+    for root in ctx.provider_roots(ProviderId::OpenCode) {
+        let paths = opencode_paths_from_root(ctx.store, &root);
+        let sqlite_sessions = scan_sessions_sqlite(ctx, &paths.db_path);
+        let json_sessions = scan_sessions_json(ctx, &paths.storage_dir);
+        sessions.extend(merge_sqlite_precedence(sqlite_sessions, json_sessions));
+    }
+    sessions
 }
 
 pub fn load_messages(store: &Store, source: &SessionSource) -> Result<Vec<SessionMessage>> {
@@ -67,23 +74,40 @@ pub fn delete_session(store: &Store, source: &SessionSource, session_id: &str) -
     }
 }
 
-fn scan_sessions_json(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let storage = opencode_storage_dir(ctx.store);
-    let session_dir = ctx.store.join_path(&storage, "session");
+fn opencode_paths_from_root(store: &Store, root: &str) -> OpenCodePaths {
+    let normalized = root
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if normalized.ends_with("/storage") {
+        let base_dir = parent_path(root).unwrap_or_else(|| opencode_base_dir(store));
+        return OpenCodePaths {
+            storage_dir: root.to_string(),
+            db_path: store.join_path(&base_dir, "opencode.db"),
+        };
+    }
+
+    OpenCodePaths {
+        storage_dir: store.join_path(root, "storage"),
+        db_path: store.join_path(root, "opencode.db"),
+    }
+}
+
+fn scan_sessions_json(ctx: &ScanContext<'_>, storage: &str) -> Vec<SessionMeta> {
+    let session_dir = ctx.store.join_path(storage, "session");
     let mut files = Vec::new();
     collect_files(ctx.store, &session_dir, "json", &mut files);
     files
         .iter()
-        .filter_map(|path| parse_json_session(ctx, &storage, path))
+        .filter_map(|path| parse_json_session(ctx, storage, path))
         .collect()
 }
 
-fn scan_sessions_sqlite(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let db_path = opencode_db_path(ctx.store);
-    if !ctx.store.exists(&db_path) {
+fn scan_sessions_sqlite(ctx: &ScanContext<'_>, db_path: &str) -> Vec<SessionMeta> {
+    if !ctx.store.exists(db_path) {
         return Vec::new();
     }
-    let Ok(temp) = ctx.store.download_to_temp(&db_path) else {
+    let Ok(temp) = ctx.store.download_to_temp(db_path) else {
         return Vec::new();
     };
     let Ok(conn) = Connection::open_with_flags(
@@ -130,7 +154,7 @@ fn scan_sessions_sqlite(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
                 created_at: Some(created),
                 last_active_at: Some(updated),
                 source: SessionSource::SQLite {
-                    db_path: db_path.clone(),
+                    db_path: db_path.to_string(),
                     session_id: session_id.clone(),
                 },
                 resume_command: Some(format!("opencode session resume {session_id}")),
@@ -259,7 +283,10 @@ fn load_messages_json(store: &Store, source: &SessionSource) -> Result<Vec<Sessi
         .collect())
 }
 
-fn load_messages_sqlite_path(db_path: &Path, session_id: &str) -> Result<Vec<SessionMessage>> {
+pub(crate) fn load_messages_sqlite_path(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Vec<SessionMessage>> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -400,7 +427,10 @@ fn extract_part_text(part_value: &Value) -> Option<String> {
                 .unwrap_or("unknown");
             Some(format!("[Tool: {tool}]"))
         }
-        _ => None,
+        _ => {
+            let text = extract_text(part_value);
+            (!text.trim().is_empty()).then_some(text)
+        }
     }
 }
 
@@ -445,10 +475,13 @@ fn path_ends_with(path: &str, suffix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use rusqlite::Connection;
     use tempfile::tempdir;
 
     use super::*;
+    use crate::storage::LocalStore;
 
     #[test]
     fn sqlite_delete_removes_session_messages_and_parts() {
@@ -488,5 +521,48 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .expect("count");
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn scan_keeps_json_only_sessions_when_sqlite_exists() {
+        let temp = tempdir().expect("tempdir");
+        let base = temp.path().join(".local").join("share").join("opencode");
+        let storage = base.join("storage");
+        let session_dir = storage.join("session");
+        fs::create_dir_all(&session_dir).expect("session dir");
+        fs::write(
+            session_dir.join("json-only.json"),
+            r#"{"id":"json-only","title":"JSON only","directory":"/tmp/json","time":{"created":"2026-03-06T21:50:12Z","updated":"2026-03-06T21:50:13Z"}}"#,
+        )
+        .expect("write json session");
+        let db_path = base.join("opencode.db");
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "
+            CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+            INSERT INTO session VALUES ('sqlite-only', 'SQLite only', '/tmp/sqlite', 1, 2);
+            ",
+        )
+        .expect("schema");
+        drop(conn);
+
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let ctx = ScanContext {
+            store: &store,
+            target_id: "local",
+            target_name: "Local",
+            path_overrides: &[],
+        };
+        let sessions = scan_sessions(&ctx);
+
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().any(|session| {
+            session.session_id == "sqlite-only"
+                && matches!(session.source, SessionSource::SQLite { .. })
+        }));
+        assert!(sessions.iter().any(|session| {
+            session.session_id == "json-only"
+                && matches!(session.source, SessionSource::Directory { .. })
+        }));
     }
 }

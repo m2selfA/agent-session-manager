@@ -4,33 +4,35 @@ use serde_json::Value;
 use crate::models::{ProviderId, SessionMessage, SessionMeta, SessionSource};
 use crate::providers::{ScanContext, expect_file_source};
 use crate::storage::Store;
-use crate::utils::{parse_timestamp_to_ms, truncate_summary};
+use crate::utils::{extract_text, parse_timestamp_to_ms, truncate_summary};
 
 pub fn scan_sessions(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let tmp_dir = ctx.store.root_for(&[".gemini", "tmp"]);
-    let Ok(project_dirs) = ctx.store.list_dir(&tmp_dir) else {
-        return Vec::new();
-    };
     let mut sessions = Vec::new();
-    for project in project_dirs {
-        let project_dir = ctx.store.join_path(&tmp_dir, &project);
-        let chats_dir = ctx.store.join_path(&project_dir, "chats");
-        let project_root = ctx
-            .store
-            .read_to_string(&ctx.store.join_path(&project_dir, ".project_root"))
-            .ok();
-        let Ok(files) = ctx.store.list_dir(&chats_dir) else {
+    for tmp_dir in ctx.provider_roots(ProviderId::Gemini) {
+        let Ok(project_dirs) = ctx.store.list_dir(&tmp_dir) else {
             continue;
         };
-        for file in files {
-            if !file.ends_with(".json") {
+        for project in project_dirs {
+            let project_dir = ctx.store.join_path(&tmp_dir, &project);
+            let chats_dir = ctx.store.join_path(&project_dir, "chats");
+            let project_root = ctx
+                .store
+                .read_to_string(&ctx.store.join_path(&project_dir, ".project_root"))
+                .ok();
+            let Ok(files) = ctx.store.list_dir(&chats_dir) else {
                 continue;
-            }
-            let path = ctx.store.join_path(&chats_dir, &file);
-            if let Some(mut meta) = parse_session(ctx.store, ctx.target_id, ctx.target_name, &path)
-            {
-                meta.project_dir = project_root.clone();
-                sessions.push(meta);
+            };
+            for file in files {
+                if !file.ends_with(".json") {
+                    continue;
+                }
+                let path = ctx.store.join_path(&chats_dir, &file);
+                if let Some(mut meta) =
+                    parse_session(ctx.store, ctx.target_id, ctx.target_name, &path)
+                {
+                    meta.project_dir = project_root.clone();
+                    sessions.push(meta);
+                }
             }
         }
     }
@@ -55,15 +57,7 @@ pub fn load_messages(store: &Store, source: &SessionSource) -> Result<Vec<Sessio
             Some("info") | Some("error") => continue,
             _ => continue,
         };
-        let mut content = match msg.get("content") {
-            Some(Value::String(text)) => text.to_string(),
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|item| item.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
+        let mut content = msg.get("content").map(extract_text).unwrap_or_default();
         if let Some(Value::Array(calls)) = msg.get("toolCalls") {
             for call in calls {
                 if let Some(name) = call.get("name").and_then(Value::as_str) {
@@ -141,4 +135,48 @@ fn parse_session(
         },
         resume_command: Some(format!("gemini --resume {session_id}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::cleanup;
+    use crate::storage::LocalStore;
+
+    #[test]
+    fn inline_data_message_keeps_attachment_marker_for_cleanup() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("gemini-session.json");
+        fs::write(
+            &path,
+            concat!(
+                "{",
+                "\"sessionId\":\"gemini-session\",",
+                "\"startTime\":\"2026-03-06T10:00:00Z\",",
+                "\"lastUpdated\":\"2026-03-06T10:01:00Z\",",
+                "\"messages\":[",
+                "{\"type\":\"user\",\"timestamp\":\"2026-03-06T10:01:00Z\",\"content\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"...\"}}]}",
+                "]",
+                "}"
+            ),
+        )
+        .expect("session");
+
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let source = SessionSource::File {
+            path: path.display().to_string(),
+        };
+        let messages = load_messages(&store, &source).expect("messages");
+        let session = parse_session(&store, "local", "Local", &path.display().to_string())
+            .expect("session meta");
+        let decision = cleanup::classify_session(&session, &messages);
+
+        assert_eq!(messages[0].content, "[attachment:image]");
+        assert!(!decision.candidate);
+        assert_eq!(decision.reason, "contains tool or attachment markers");
+    }
 }

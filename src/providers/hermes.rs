@@ -12,22 +12,14 @@ use crate::storage::Store;
 use crate::utils::{TITLE_MAX_CHARS, extract_text, parse_timestamp_to_ms, truncate_summary};
 
 pub fn scan_sessions(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let sqlite_sessions = scan_sessions_sqlite(ctx);
-    let json_sessions = scan_sessions_jsonl(ctx);
-    if sqlite_sessions.is_empty() {
-        return json_sessions;
+    let mut sessions = Vec::new();
+    for root in ctx.provider_roots(ProviderId::Hermes) {
+        let paths = hermes_paths_from_root(ctx.store, &root);
+        let sqlite_sessions = scan_sessions_sqlite(ctx, &paths.db_path);
+        let json_sessions = scan_sessions_jsonl(ctx, &paths.sessions_dir);
+        sessions.extend(merge_sqlite_precedence(sqlite_sessions, json_sessions));
     }
-    let ids: HashSet<String> = sqlite_sessions
-        .iter()
-        .map(|session| session.session_id.clone())
-        .collect();
-    let mut merged = sqlite_sessions;
-    for session in json_sessions {
-        if !ids.contains(&session.session_id) {
-            merged.push(session);
-        }
-    }
-    merged
+    sessions
 }
 
 pub fn load_messages(store: &Store, source: &SessionSource) -> Result<Vec<SessionMessage>> {
@@ -66,20 +58,36 @@ pub fn delete_session(store: &Store, source: &SessionSource, session_id: &str) -
     }
 }
 
-fn hermes_db_path(store: &Store) -> String {
-    store.root_for(&[".hermes", "state.db"])
+#[derive(Debug, Clone)]
+struct HermesPaths {
+    sessions_dir: String,
+    db_path: String,
 }
 
-fn hermes_sessions_dir(store: &Store) -> String {
-    store.root_for(&[".hermes", "sessions"])
+fn hermes_paths_from_root(store: &Store, root: &str) -> HermesPaths {
+    let normalized = root
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if normalized.ends_with("/sessions") {
+        let base_dir = parent_path(root).unwrap_or_else(|| store.root_for(&[".hermes"]));
+        return HermesPaths {
+            sessions_dir: root.to_string(),
+            db_path: store.join_path(&base_dir, "state.db"),
+        };
+    }
+
+    HermesPaths {
+        sessions_dir: store.join_path(root, "sessions"),
+        db_path: store.join_path(root, "state.db"),
+    }
 }
 
-fn scan_sessions_sqlite(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let db_path = hermes_db_path(ctx.store);
-    if !ctx.store.exists(&db_path) {
+fn scan_sessions_sqlite(ctx: &ScanContext<'_>, db_path: &str) -> Vec<SessionMeta> {
+    if !ctx.store.exists(db_path) {
         return Vec::new();
     }
-    let Ok(temp) = ctx.store.download_to_temp(&db_path) else {
+    let Ok(temp) = ctx.store.download_to_temp(db_path) else {
         return Vec::new();
     };
     let Ok(conn) = Connection::open_with_flags(
@@ -106,7 +114,7 @@ fn scan_sessions_sqlite(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
         return Vec::new();
     };
     rows.flatten()
-        .filter_map(|row| sqlite_row_to_session_meta(ctx, &db_path, &row))
+        .filter_map(|row| sqlite_row_to_session_meta(ctx, db_path, &row))
         .collect()
 }
 
@@ -154,11 +162,10 @@ fn sqlite_row_to_session_meta(
     })
 }
 
-fn scan_sessions_jsonl(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let sessions_dir = hermes_sessions_dir(ctx.store);
+fn scan_sessions_jsonl(ctx: &ScanContext<'_>, sessions_dir: &str) -> Vec<SessionMeta> {
     let mut files = Vec::new();
-    collect_files(ctx.store, &sessions_dir, "jsonl", &mut files);
-    collect_files(ctx.store, &sessions_dir, "json", &mut files);
+    collect_files(ctx.store, sessions_dir, "jsonl", &mut files);
+    collect_files(ctx.store, sessions_dir, "json", &mut files);
     files
         .iter()
         .filter_map(|path| parse_jsonl_session(ctx.store, ctx.target_id, ctx.target_name, path))
@@ -322,7 +329,10 @@ fn load_messages_jsonl(store: &Store, source: &SessionSource) -> Result<Vec<Sess
     Ok(messages)
 }
 
-fn load_messages_sqlite_path(db_path: &Path, session_id: &str) -> Result<Vec<SessionMessage>> {
+pub(crate) fn load_messages_sqlite_path(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Vec<SessionMessage>> {
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -389,12 +399,40 @@ fn row_to_json(row: &rusqlite::Row<'_>, columns: &[String]) -> Value {
     Value::Object(map)
 }
 
+fn parent_path(path: &str) -> Option<String> {
+    path.rsplit_once(['/', '\\'])
+        .map(|(parent, _)| parent.to_string())
+}
+
+fn merge_sqlite_precedence(
+    sqlite_sessions: Vec<SessionMeta>,
+    json_sessions: Vec<SessionMeta>,
+) -> Vec<SessionMeta> {
+    if sqlite_sessions.is_empty() {
+        return json_sessions;
+    }
+    let sqlite_ids: HashSet<String> = sqlite_sessions
+        .iter()
+        .map(|session| session.session_id.clone())
+        .collect();
+    let mut merged = sqlite_sessions;
+    for session in json_sessions {
+        if !sqlite_ids.contains(&session.session_id) {
+            merged.push(session);
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use rusqlite::Connection;
     use tempfile::tempdir;
 
     use super::*;
+    use crate::storage::LocalStore;
 
     #[test]
     fn sqlite_delete_removes_session_and_messages() {
@@ -424,5 +462,53 @@ mod tests {
             .expect("count messages");
         assert_eq!(sessions, 0);
         assert_eq!(messages, 0);
+    }
+
+    #[test]
+    fn scan_keeps_json_only_sessions_when_sqlite_exists() {
+        let temp = tempdir().expect("tempdir");
+        let hermes = temp.path().join(".hermes");
+        let sessions_dir = hermes.join("sessions");
+        fs::create_dir_all(&sessions_dir).expect("sessions dir");
+        fs::write(
+            sessions_dir.join("json-only.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"json-only\",\"title\":\"JSON only\",\"cwd\":\"/tmp/json\",\"timestamp\":\"2026-03-06T21:50:12Z\"}\n",
+                "{\"role\":\"user\",\"content\":\"JSON only prompt\",\"timestamp\":\"2026-03-06T21:50:13Z\"}\n"
+            ),
+        )
+        .expect("write json session");
+        let db_path = hermes.join("state.db");
+        let conn = Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, started_at TEXT, updated_at TEXT);
+            INSERT INTO sessions VALUES (
+                'sqlite-only', 'SQLite only', '/tmp/sqlite', '2026-03-06T21:50:12Z',
+                '2026-03-06T21:50:13Z'
+            );
+            "#,
+        )
+        .expect("schema");
+        drop(conn);
+
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let ctx = ScanContext {
+            store: &store,
+            target_id: "local",
+            target_name: "Local",
+            path_overrides: &[],
+        };
+        let sessions = scan_sessions(&ctx);
+
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.iter().any(|session| {
+            session.session_id == "sqlite-only"
+                && matches!(session.source, SessionSource::SQLite { .. })
+        }));
+        assert!(sessions.iter().any(|session| {
+            session.session_id == "json-only"
+                && matches!(session.source, SessionSource::File { .. })
+        }));
     }
 }

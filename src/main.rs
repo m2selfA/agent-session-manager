@@ -1,5 +1,7 @@
 mod app;
+mod cleanup;
 mod config;
+mod keymap;
 mod models;
 mod providers;
 mod remote;

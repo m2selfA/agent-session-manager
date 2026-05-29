@@ -12,9 +12,10 @@ use crate::utils::{
 };
 
 pub fn scan_sessions(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let root = ctx.store.root_for(&[".claude", "projects"]);
     let mut files = Vec::new();
-    collect_files(ctx.store, &root, "jsonl", &mut files);
+    for root in ctx.provider_roots(ProviderId::Claude) {
+        collect_files(ctx.store, &root, "jsonl", &mut files);
+    }
     files
         .iter()
         .filter_map(|path| parse_session(ctx.store, ctx.target_id, ctx.target_name, path))
@@ -219,6 +220,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::cleanup;
     use crate::storage::LocalStore;
 
     #[test]
@@ -246,5 +248,32 @@ mod tests {
 
         assert!(!path.exists());
         assert!(!sidecar.exists());
+    }
+
+    #[test]
+    fn image_only_message_keeps_attachment_marker_for_cleanup() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("session-image.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"sessionId\":\"session-image\",\"cwd\":\"/tmp/project\",\"timestamp\":\"2026-03-06T10:00:00Z\"}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"...\"}}]},\"sessionId\":\"session-image\",\"timestamp\":\"2026-03-06T10:01:00Z\"}\n"
+            ),
+        )
+        .expect("session");
+
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let source = SessionSource::File {
+            path: path.display().to_string(),
+        };
+        let messages = load_messages(&store, &source).expect("messages");
+        let session = parse_session(&store, "local", "Local", &path.display().to_string())
+            .expect("session meta");
+        let decision = cleanup::classify_session(&session, &messages);
+
+        assert_eq!(messages[0].content, "[attachment:image]");
+        assert!(!decision.candidate);
+        assert_eq!(decision.reason, "contains tool or attachment markers");
     }
 }

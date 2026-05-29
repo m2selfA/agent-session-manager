@@ -13,32 +13,33 @@ use crate::utils::{
 };
 
 pub fn scan_sessions(ctx: &ScanContext<'_>) -> Vec<SessionMeta> {
-    let agents_dir = ctx.store.root_for(&[".openclaw", "agents"]);
-    let Ok(agent_names) = ctx.store.list_dir(&agents_dir) else {
-        return Vec::new();
-    };
     let mut sessions = Vec::new();
-    for agent in agent_names {
-        let sessions_dir = ctx
-            .store
-            .join_path(&ctx.store.join_path(&agents_dir, &agent), "sessions");
-        let display_names = load_display_names(ctx.store, &sessions_dir);
-        let Ok(files) = ctx.store.list_dir(&sessions_dir) else {
+    for agents_dir in ctx.provider_roots(ProviderId::OpenClaw) {
+        let Ok(agent_names) = ctx.store.list_dir(&agents_dir) else {
             continue;
         };
-        for file in files {
-            if !file.ends_with(".jsonl") {
+        for agent in agent_names {
+            let sessions_dir = ctx
+                .store
+                .join_path(&ctx.store.join_path(&agents_dir, &agent), "sessions");
+            let display_names = load_display_names(ctx.store, &sessions_dir);
+            let Ok(files) = ctx.store.list_dir(&sessions_dir) else {
                 continue;
-            }
-            let path = ctx.store.join_path(&sessions_dir, &file);
-            if let Some(meta) = parse_session(
-                ctx.store,
-                ctx.target_id,
-                ctx.target_name,
-                &path,
-                Some(&display_names),
-            ) {
-                sessions.push(meta);
+            };
+            for file in files {
+                if !file.ends_with(".jsonl") {
+                    continue;
+                }
+                let path = ctx.store.join_path(&sessions_dir, &file);
+                if let Some(meta) = parse_session(
+                    ctx.store,
+                    ctx.target_id,
+                    ctx.target_name,
+                    &path,
+                    Some(&display_names),
+                ) {
+                    sessions.push(meta);
+                }
             }
         }
     }

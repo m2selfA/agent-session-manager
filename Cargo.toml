@@ -1,12 +1,14 @@
 [package]
 name = "agent-session-manager"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 color-eyre = "0.6"
+base64 = "0.22"
 crossterm = "0.28"
 dirs = "6"
+flate2 = "1"
 ratatui = "0.29"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

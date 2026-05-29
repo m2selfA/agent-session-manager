@@ -61,6 +61,13 @@ impl Store {
         }
     }
 
+    pub fn find_files_with_extension(&self, root: &str, ext: &str) -> Result<Option<Vec<String>>> {
+        match self {
+            Store::Local(_) => Ok(None),
+            Store::Remote(store) => store.find_files_with_extension(root, ext),
+        }
+    }
+
     pub fn read_to_string(&self, path: &str) -> Result<String> {
         match self {
             Store::Local(store) => store.read_to_string(path),
@@ -238,14 +245,16 @@ impl RemoteStore {
         self.client.list_names(path)
     }
 
+    fn find_files_with_extension(&self, root: &str, ext: &str) -> Result<Option<Vec<String>>> {
+        self.client.find_files_with_extension(root, ext)
+    }
+
     fn read_to_string(&self, path: &str) -> Result<String> {
         self.client.read_to_string(path)
     }
 
     fn download_to_temp(&self, path: &str) -> Result<tempfile::NamedTempFile> {
-        let temp = tempfile::NamedTempFile::new().context("Failed to create temp file")?;
-        self.client.download(path, temp.path())?;
-        Ok(temp)
+        self.download_to_closed_temp(path, "Failed to create temp file")
     }
 
     fn remove_file(&self, path: &str) -> Result<()> {
@@ -270,8 +279,7 @@ impl RemoteStore {
         F: FnOnce(&Path) -> Result<bool>,
     {
         let before = self.client.fingerprint(db_path)?;
-        let temp = tempfile::NamedTempFile::new().context("Failed to create temp sqlite file")?;
-        self.client.download(db_path, temp.path())?;
+        let temp = self.download_to_closed_temp(db_path, "Failed to create temp sqlite file")?;
         let changed = mutate(temp.path())?;
         if !changed {
             return Ok(false);
@@ -285,8 +293,61 @@ impl RemoteStore {
         self.client.replace_file(&remote_tmp, db_path)?;
         Ok(true)
     }
+
+    fn download_to_closed_temp(
+        &self,
+        path: &str,
+        create_error: &'static str,
+    ) -> Result<tempfile::NamedTempFile> {
+        let temp_path = tempfile::NamedTempFile::new()
+            .context(create_error)?
+            .into_temp_path();
+        let local_path = temp_path.to_path_buf();
+        let _ = fs::remove_file(&local_path);
+        self.client.download(path, &local_path)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&local_path)
+            .with_context(|| format!("Failed to open downloaded remote file {path}"))?;
+        Ok(tempfile::NamedTempFile::from_parts(file, temp_path))
+    }
 }
 
 fn normalize_remote_compare_path(path: &str) -> String {
     path.replace('\\', "/").to_ascii_lowercase()
+}
+
+#[cfg(test)]
+pub(crate) fn remote_store_for_test(info: RemoteInfo) -> Store {
+    Store::Remote(RemoteStore {
+        client: RemoteClient::from_parts_for_test("test", info.clone()),
+        home: remote_home_for_paths(&info),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{RemoteOs, RemoteTextTransport};
+
+    #[test]
+    fn windows_remote_store_uses_sftp_native_paths_for_scanning() {
+        let store = remote_store_for_test(RemoteInfo {
+            os: RemoteOs::Windows,
+            home: "/C:/Users/alice".to_string(),
+            text_transport: RemoteTextTransport::WindowsGzipBase64,
+            tar_available: false,
+            find_available: false,
+        });
+
+        assert_eq!(
+            store.root_for(&[".claude", "projects"]),
+            "/C:/Users/alice/.claude/projects"
+        );
+        assert_eq!(
+            store.join_path("/C:/Users/alice/.claude/projects", "project"),
+            "/C:/Users/alice/.claude/projects/project"
+        );
+    }
 }

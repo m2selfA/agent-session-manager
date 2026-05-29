@@ -34,8 +34,9 @@ pub fn extract_text(content: &Value) -> String {
         Value::Object(map) => map
             .get("text")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+            .map(str::to_string)
+            .or_else(|| attachment_marker(content))
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -77,7 +78,43 @@ fn extract_text_from_item(item: &Value) -> Option<String> {
         }
     }
 
-    None
+    attachment_marker(item)
+}
+
+fn attachment_marker(item: &Value) -> Option<String> {
+    let map = item.as_object()?;
+    let item_type = map.get("type").and_then(Value::as_str).unwrap_or("");
+    let kind = if type_contains(item_type, "image")
+        || map.contains_key("inlineData")
+        || map.contains_key("inline_data")
+    {
+        "image"
+    } else if type_contains(item_type, "file")
+        || type_contains(item_type, "document")
+        || map.contains_key("fileData")
+        || map.contains_key("file_data")
+        || map.contains_key("file_id")
+        || map.contains_key("fileId")
+    {
+        "file"
+    } else if type_contains(item_type, "attachment")
+        || type_contains(item_type, "media")
+        || map.contains_key("mimeType")
+        || map.contains_key("mime_type")
+        || map.contains_key("mediaType")
+        || map.contains_key("media_type")
+        || map.contains_key("source")
+        || map.contains_key("uri")
+    {
+        "unknown"
+    } else {
+        return None;
+    };
+    Some(format!("[attachment:{kind}]"))
+}
+
+fn type_contains(value: &str, needle: &str) -> bool {
+    value.to_ascii_lowercase().contains(needle)
 }
 
 pub fn truncate_summary(text: &str, max_chars: usize) -> String {
@@ -132,6 +169,34 @@ mod tests {
         assert_eq!(
             parse_timestamp_to_ms(&json!("1970-01-01T00:00:01Z")),
             Some(1000)
+        );
+    }
+
+    #[test]
+    fn extract_text_preserves_tool_and_attachment_markers() {
+        let content = json!([
+            {"type": "text", "text": "hello"},
+            {"type": "tool_use", "name": "search"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "..."}}
+        ]);
+
+        assert_eq!(
+            extract_text(&content),
+            "hello\n[Tool: search]\n[attachment:image]"
+        );
+    }
+
+    #[test]
+    fn extract_text_marks_gemini_file_and_inline_data_parts() {
+        assert_eq!(
+            extract_text(
+                &json!({"fileData": {"mimeType": "application/pdf", "fileUri": "file://a"}})
+            ),
+            "[attachment:file]"
+        );
+        assert_eq!(
+            extract_text(&json!({"inlineData": {"mimeType": "image/png", "data": "..."}})),
+            "[attachment:image]"
         );
     }
 }
