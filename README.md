@@ -1,6 +1,6 @@
 # agent-session-manager
 
-Version: `0.3.0`
+Version: `0.3.1`
 
 A Rust TUI for viewing and cleaning agent sessions on local and remote machines.
 
