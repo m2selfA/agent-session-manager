@@ -47,6 +47,7 @@ pub fn load_messages(store: &Store, source: &SessionSource) -> Result<Vec<Sessio
         SessionSource::SQLite {
             db_path,
             session_id,
+            ..
         } => {
             let temp = store.download_to_temp(db_path)?;
             load_messages_sqlite_path(temp.path(), session_id)
@@ -60,6 +61,7 @@ pub fn delete_session(store: &Store, source: &SessionSource, session_id: &str) -
         SessionSource::SQLite {
             db_path,
             session_id: source_session_id,
+            ..
         } => {
             if source_session_id != session_id {
                 bail!(
@@ -156,6 +158,7 @@ fn scan_sessions_sqlite(ctx: &ScanContext<'_>, db_path: &str) -> Vec<SessionMeta
                 source: SessionSource::SQLite {
                     db_path: db_path.to_string(),
                     session_id: session_id.clone(),
+                    transcript_path: None,
                 },
                 resume_command: Some(format!("opencode session resume {session_id}")),
             }

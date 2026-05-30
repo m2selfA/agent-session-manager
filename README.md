@@ -1,6 +1,6 @@
 # agent-session-manager
 
-Version: `0.2.0`
+Version: `0.3.0`
 
 A Rust TUI for viewing and cleaning agent sessions on local and remote machines.
 
@@ -9,9 +9,9 @@ The tool is built for routine maintenance: find historical sessions from Codex, 
 ## Features
 
 - Scan, view, search, and delete local sessions.
-- Manage remote sessions through the local `ssh` and `sftp` commands.
+- Manage remote sessions through built-in SSH and SFTP support.
 - Start immediately with local sessions while remote targets scan in the background.
-- Detect remote host OS automatically through `sftp pwd`.
+- Detect remote host OS automatically from the remote home path.
 - Support file-backed sessions and SQLite-backed sessions.
 - Preview, delete, and verify one session or a marked batch of sessions.
 - Quickly mark tiny throwaway sessions for safe cleanup.
@@ -24,7 +24,7 @@ The tool is built for routine maintenance: find historical sessions from Codex, 
 | Provider | Default locations |
 | --- | --- |
 | Codex | `~/.codex/sessions`, `~/.codex/archived_sessions` |
-| Claude | `~/.claude/projects` |
+| Claude | `~/.claude/projects`, compat: `~/.claude/transcripts`, `~/.claude/sessions` |
 | Gemini | `~/.gemini/tmp` |
 | OpenCode | `~/.local/share/opencode/storage`, `~/.local/share/opencode/opencode.db` |
 | OpenClaw | `~/.openclaw/agents` |
@@ -35,8 +35,8 @@ Remote targets use the detected remote home directory with the same provider-rel
 ## Requirements
 
 - Rust toolchain
-- Local `ssh` and `sftp` commands
 - Non-interactive SSH authentication for remote targets, such as an SSH config alias, key, or agent
+- A usable `known_hosts` file for hosts that should already be trusted; unknown hosts are added on first connect
 
 The application does not store SSH passwords and does not handle interactive password prompts.
 
@@ -139,7 +139,7 @@ Press `t` to open target management. When adding or editing a target, fill in:
 
 Remote targets do not block startup. The TUI loads local sessions first, then connects to each configured remote target in a background worker. Remote targets scan concurrently with each other; providers on the same target scan serially to avoid spawning too many SSH/SFTP processes.
 
-After saving, the background scan uses `sftp pwd` to detect the remote home directory and operating system:
+After saving, the background scan resolves the remote home directory and operating system over SFTP:
 
 - `/home/alice` is treated as Unix.
 - `/C:/Users/alice` is treated as Windows.
@@ -149,7 +149,7 @@ Remote targets enable all providers by default.
 Provider root override semantics:
 
 - Codex: root containing `*.jsonl` sessions, replacing both default Codex roots.
-- Claude: root containing project `*.jsonl` sessions.
+- Claude: either a project-session root, or the `.claude` base directory. The app prefers `projects/`, enriches metadata from `sessions-index.json` and `history.jsonl`, and also scans compatible `transcripts/` and `sessions/` roots.
 - Gemini: replacement for `~/.gemini/tmp`.
 - OpenCode: either the OpenCode base directory or its `storage` directory. The paired `opencode.db` path is derived automatically.
 - OpenClaw: replacement for `~/.openclaw/agents`.
@@ -177,11 +177,13 @@ enabledProviders = ["codex", "claude"]
 
 [remotes.pathOverrides]
 codex = "/data/agent/codex-sessions"
-claude = "/data/agent/claude-projects"
+claude = "/data/agent/.claude"
 opencode = "/data/opencode"
 ```
 
 The TUI writes `name`, `sshTarget`, the default provider list, and non-empty provider root overrides.
+
+For Claude, `sessions-index.json` and `history.jsonl` are used as metadata sources and are not listed as standalone sessions.
 
 ## Delete Semantics
 

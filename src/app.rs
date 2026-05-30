@@ -6,9 +6,11 @@ use std::thread;
 
 use color_eyre::eyre::{Context, Result, eyre};
 use time::OffsetDateTime;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
 
 use crate::cleanup;
 use crate::config::{self, AppConfig, RemoteTargetConfig};
+use crate::data::{DataCommand, DataEvent};
 use crate::keymap::TextInput;
 use crate::models::{
     DeletePreviewItem, DeleteSessionOutcome, DeleteSessionRequest, DeleteSurface, ProviderId,
@@ -107,6 +109,14 @@ pub struct App {
     pub should_quit: bool,
     pub target_form: TargetForm,
     pub(crate) remote_scan: RemoteScanState,
+    pub(crate) message_request: u64,
+    pub(crate) message_load_in_flight: bool,
+    pub(crate) message_reload_pending: bool,
+    pub(crate) cleanup_request: u64,
+    pub(crate) delete_request: u64,
+    pub(crate) export_request: u64,
+    pub(crate) config_request: u64,
+    pub(crate) data_sender: Option<Sender<DataCommand>>,
 }
 
 #[derive(Debug, Default)]
@@ -120,7 +130,7 @@ pub struct RemoteScanState {
 }
 
 #[derive(Debug)]
-enum RemoteScanEvent {
+pub(crate) enum RemoteScanEvent {
     Started {
         generation: u64,
         target_id: String,
@@ -153,6 +163,109 @@ enum RemoteScanEvent {
 }
 
 impl App {
+    pub fn bootstrap(config: AppConfig) -> Self {
+        Self {
+            config,
+            targets: vec![scanner::build_local_target()],
+            sessions: Vec::new(),
+            messages: Vec::new(),
+            outcomes: Vec::new(),
+            delete_preview: Vec::new(),
+            resume_command: None,
+            selected: 0,
+            session_scroll: 0,
+            target_selected: 0,
+            target_filter: None,
+            provider_filter: None,
+            search: TextInput::new(),
+            details_scroll: 0,
+            details_compact: true,
+            details_compact_wrap: false,
+            details_view_rows: 1,
+            details_line_count: 0,
+            details_message_offsets: Vec::new(),
+            selected_for_delete: HashSet::new(),
+            mode: Mode::Sessions,
+            previous_mode: Mode::Sessions,
+            status: "Loading local sessions...".to_string(),
+            should_quit: false,
+            target_form: TargetForm::new(),
+            remote_scan: RemoteScanState::default(),
+            message_request: 0,
+            message_load_in_flight: false,
+            message_reload_pending: false,
+            cleanup_request: 0,
+            delete_request: 0,
+            export_request: 0,
+            config_request: 0,
+            data_sender: None,
+        }
+    }
+
+    pub fn attach_data_sender(&mut self, sender: Sender<DataCommand>) {
+        self.data_sender = Some(sender);
+    }
+
+    pub fn start_async_refresh(&mut self) {
+        if self.data_sender.is_none() {
+            self.refresh();
+            return;
+        }
+        self.queue_refresh("Loading local sessions...");
+    }
+
+    fn queue_refresh(&mut self, status: &str) {
+        let generation = self.remote_scan.generation.saturating_add(1);
+        if self.enqueue(DataCommand::Refresh {
+            generation,
+            config: self.config.clone(),
+        }) {
+            self.begin_refresh_state(status, generation);
+        }
+    }
+
+    fn enqueue(&mut self, command: DataCommand) -> bool {
+        if let Some(sender) = &self.data_sender {
+            match sender.try_send(command) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    self.status = "Background queue is full; try again shortly".to_string();
+                    false
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.status = "Background worker stopped; restart the TUI".to_string();
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    }
+
+    fn begin_refresh_state(&mut self, status: &str, generation: u64) {
+        self.remote_scan.generation = generation;
+        self.remote_scan.failed.clear();
+        self.remote_scan.scanning.clear();
+        self.remote_scan.total = self.config.remotes.iter().map(remote_provider_count).sum();
+        self.remote_scan.pending = self.remote_scan.total.saturating_add(1);
+        self.remote_scan.receiver = None;
+        self.targets.clear();
+        self.targets.push(scanner::build_local_target());
+        for remote in &self.config.remotes {
+            self.targets
+                .push(scanner::build_remote_placeholder(remote, "pending"));
+        }
+        self.sessions.clear();
+        self.messages.clear();
+        self.message_load_in_flight = false;
+        self.message_reload_pending = false;
+        self.selected = 0;
+        self.session_scroll = 0;
+        self.selected_for_delete.clear();
+        self.reset_details_scroll();
+        self.status = status.to_string();
+    }
+
     fn start_remote_scan(&mut self) {
         self.remote_scan.generation = self.remote_scan.generation.saturating_add(1);
         self.remote_scan.failed.clear();
@@ -222,7 +335,11 @@ impl App {
         }
     }
 
-    fn apply_scan_event(&mut self, event: RemoteScanEvent, last_status: &mut Option<String>) {
+    pub(crate) fn apply_scan_event(
+        &mut self,
+        event: RemoteScanEvent,
+        last_status: &mut Option<String>,
+    ) {
         match event {
             RemoteScanEvent::Started {
                 generation,
@@ -344,7 +461,7 @@ impl App {
         self.sessions.extend(sessions);
     }
 
-    fn sort_and_clamp_after_scan(&mut self) {
+    pub(crate) fn sort_and_clamp_after_scan(&mut self) {
         self.sessions.sort_by_key(|session| {
             std::cmp::Reverse((session.sort_key(), session.target_id.clone()))
         });
@@ -354,11 +471,11 @@ impl App {
     }
 
     fn completed_remote_count(&self) -> usize {
-        self.remote_scan
-            .total
-            .saturating_sub(self.remote_scan.pending)
+        let remote_pending = self.remote_scan.pending.min(self.remote_scan.total);
+        self.remote_scan.total.saturating_sub(remote_pending)
     }
 
+    #[allow(dead_code)]
     fn initial_status(&self) -> String {
         if self.remote_scan.total == 0 {
             format!("Loaded {} local sessions", self.sessions.len())
@@ -405,6 +522,7 @@ impl App {
         }
     }
 
+    #[allow(dead_code)]
     pub fn load() -> Result<Self> {
         let config = config::load_config()?;
         let local_target = scanner::build_local_target();
@@ -436,6 +554,14 @@ impl App {
             should_quit: false,
             target_form: TargetForm::new(),
             remote_scan: RemoteScanState::default(),
+            message_request: 0,
+            message_load_in_flight: false,
+            message_reload_pending: false,
+            cleanup_request: 0,
+            delete_request: 0,
+            export_request: 0,
+            config_request: 0,
+            data_sender: None,
         };
         app.sort_and_clamp_after_scan();
         app.load_selected_messages();
@@ -455,6 +581,15 @@ impl App {
         self.status = self.refresh_status();
     }
 
+    pub fn refresh_async(&mut self) {
+        if self.data_sender.is_none() {
+            self.refresh();
+            return;
+        }
+        self.queue_refresh("Refreshing sessions...");
+    }
+
+    #[allow(dead_code)]
     pub fn drain_scan_events(&mut self) {
         let Some(receiver) = self.remote_scan.receiver.take() else {
             return;
@@ -530,6 +665,27 @@ impl App {
             self.selected = (self.selected + delta as usize).min(len - 1);
         }
         self.load_selected_messages();
+    }
+
+    pub fn move_selection_async(&mut self, delta: isize) {
+        if self.data_sender.is_none() {
+            self.move_selection(delta);
+            return;
+        }
+        let len = self.filtered_sessions().len();
+        if len == 0 {
+            self.selected = 0;
+            self.session_scroll = 0;
+            self.messages.clear();
+            self.reset_details_scroll();
+            return;
+        }
+        if delta < 0 {
+            self.selected = self.selected.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.selected = (self.selected + delta as usize).min(len - 1);
+        }
+        self.request_selected_messages_async();
     }
 
     pub fn ensure_selected_session_visible(&mut self, visible_items: usize) {
@@ -630,6 +786,26 @@ impl App {
         self.load_selected_messages();
     }
 
+    pub fn cycle_provider_async(&mut self) {
+        if self.data_sender.is_none() {
+            self.cycle_provider();
+            return;
+        }
+        self.provider_filter = match self.provider_filter {
+            None => Some(ProviderId::Codex),
+            Some(current) => {
+                let index = ProviderId::ALL
+                    .iter()
+                    .position(|provider| *provider == current)
+                    .unwrap_or(0);
+                ProviderId::ALL.get(index + 1).copied()
+            }
+        };
+        self.selected = 0;
+        self.session_scroll = 0;
+        self.request_selected_messages_async();
+    }
+
     pub fn cycle_target(&mut self) {
         let mut ids = vec![None];
         ids.extend(self.targets.iter().map(|target| Some(target.id.clone())));
@@ -641,6 +817,23 @@ impl App {
         self.selected = 0;
         self.session_scroll = 0;
         self.load_selected_messages();
+    }
+
+    pub fn cycle_target_async(&mut self) {
+        if self.data_sender.is_none() {
+            self.cycle_target();
+            return;
+        }
+        let mut ids = vec![None];
+        ids.extend(self.targets.iter().map(|target| Some(target.id.clone())));
+        let current = ids
+            .iter()
+            .position(|id| *id == self.target_filter)
+            .unwrap_or(0);
+        self.target_filter = ids[(current + 1) % ids.len()].clone();
+        self.selected = 0;
+        self.session_scroll = 0;
+        self.request_selected_messages_async();
     }
 
     pub fn toggle_selected_for_delete(&mut self) {
@@ -715,6 +908,21 @@ impl App {
         } else {
             format!("Marked {count} small sessions; skipped {load_errors} unreadable")
         };
+    }
+
+    pub fn begin_small_session_cleanup_async(&mut self) {
+        if self.data_sender.is_none() {
+            self.begin_small_session_cleanup();
+            return;
+        }
+        self.cleanup_request = self.cleanup_request.saturating_add(1);
+        if self.enqueue(DataCommand::Cleanup {
+            request_id: self.cleanup_request,
+            targets: self.targets.clone(),
+            sessions: self.sessions.clone(),
+        }) {
+            self.status = "Scanning small sessions...".to_string();
+        }
     }
 
     pub fn cancel_delete(&mut self) {
@@ -796,6 +1004,134 @@ impl App {
         };
     }
 
+    pub fn confirm_delete_async(&mut self) {
+        if self.data_sender.is_none() {
+            self.confirm_delete();
+            return;
+        }
+        self.delete_request = self.delete_request.saturating_add(1);
+        let requests = self.delete_requests();
+        let request_count = requests.len();
+        if self.enqueue(DataCommand::Delete {
+            request_id: self.delete_request,
+            targets: self.targets.clone(),
+            requests,
+        }) {
+            self.status = format!("Deleting {request_count} session(s)...");
+            self.mode = Mode::Sessions;
+            self.delete_preview.clear();
+        }
+    }
+
+    fn delete_requests(&self) -> Vec<DeleteSessionRequest> {
+        self.sessions
+            .iter()
+            .filter(|session| self.selected_for_delete.contains(&session_key(session)))
+            .map(|session| DeleteSessionRequest {
+                target_id: session.target_id.clone(),
+                provider_id: session.provider_id,
+                session_id: session.session_id.clone(),
+                source: session.source.clone(),
+            })
+            .collect()
+    }
+
+    fn apply_delete_result(&mut self, outcomes: Vec<DeleteSessionOutcome>) {
+        self.outcomes = outcomes;
+        let successful_keys = self
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.success)
+            .map(outcome_key)
+            .collect::<HashSet<_>>();
+        let successes = self
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.success)
+            .count();
+        let failures = self.outcomes.len().saturating_sub(successes);
+        let failure_details = self
+            .outcomes
+            .iter()
+            .filter_map(|outcome| {
+                outcome.error.as_ref().map(|error| {
+                    format!(
+                        "{}:{}:{} {error}",
+                        outcome.target_id, outcome.provider_id, outcome.session_id
+                    )
+                })
+            })
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        self.selected_for_delete.clear();
+        self.delete_preview.clear();
+        self.sessions
+            .retain(|session| !successful_keys.contains(&session_key(session)));
+        self.sort_and_clamp_after_scan();
+        self.request_selected_messages_async();
+        let remaining = self
+            .sessions
+            .iter()
+            .filter(|session| successful_keys.contains(&session_key(session)))
+            .map(|session| format!("{}:{}", session.provider_id, session.session_id))
+            .collect::<Vec<_>>();
+        let verified = successes.saturating_sub(remaining.len());
+        self.status = if failure_details.is_empty() && remaining.is_empty() {
+            format!("Deleted {successes}; verified {verified}; failed {failures}")
+        } else {
+            let remaining_details = remaining
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let mut details = Vec::new();
+            if !failure_details.is_empty() {
+                details.push(format!("failures: {failure_details}"));
+            }
+            if !remaining_details.is_empty() {
+                details.push(format!("remaining: {remaining_details}"));
+            }
+            format!(
+                "Deleted {successes}; verified {verified}; failed {failures}; remaining {}: {}",
+                remaining.len(),
+                details.join(" | ")
+            )
+        };
+        self.refresh_async();
+    }
+
+    fn apply_cleanup_result(
+        &mut self,
+        candidates: Vec<(String, DeletePreviewItem)>,
+        load_errors: usize,
+    ) {
+        if candidates.is_empty() {
+            self.status = if load_errors == 0 {
+                "No small sessions found".to_string()
+            } else {
+                format!("No small sessions found; skipped {load_errors} unreadable")
+            };
+            return;
+        }
+
+        let count = candidates.len();
+        self.selected_for_delete.clear();
+        self.delete_preview.clear();
+        for (key, preview) in candidates {
+            self.selected_for_delete.insert(key);
+            self.delete_preview.push(preview);
+        }
+        self.previous_mode = self.mode;
+        self.mode = Mode::ConfirmDelete;
+        self.status = if load_errors == 0 {
+            format!("Marked {count} small sessions")
+        } else {
+            format!("Marked {count} small sessions; skipped {load_errors} unreadable")
+        };
+    }
+
     pub fn open_resume(&mut self) {
         let Some(session) = self.selected_session() else {
             self.status = "No session selected".to_string();
@@ -852,6 +1188,27 @@ impl App {
         Ok(())
     }
 
+    pub fn export_selected_markdown_async(&mut self) {
+        if self.data_sender.is_none() {
+            if let Err(error) = self.export_selected_markdown() {
+                self.status = format!("Export failed: {error}");
+            }
+            return;
+        }
+        let Some(session) = self.selected_session().cloned() else {
+            self.status = "No session selected".to_string();
+            return;
+        };
+        self.export_request = self.export_request.saturating_add(1);
+        if self.enqueue(DataCommand::Export {
+            request_id: self.export_request,
+            targets: self.targets.clone(),
+            session,
+        }) {
+            self.status = "Exporting selected session...".to_string();
+        }
+    }
+
     pub fn load_selected_messages(&mut self) {
         let Some(session) = self.selected_session().cloned() else {
             self.messages.clear();
@@ -869,6 +1226,39 @@ impl App {
                 self.reset_details_scroll();
                 self.status = format!("Failed to load messages: {error}");
             }
+        }
+    }
+
+    pub fn request_selected_messages_async(&mut self) {
+        if self.data_sender.is_none() {
+            self.load_selected_messages();
+            return;
+        }
+        let Some(session) = self.selected_session().cloned() else {
+            self.messages.clear();
+            self.reset_details_scroll();
+            return;
+        };
+        let key = session_key(&session);
+        self.messages.clear();
+        self.reset_details_scroll();
+        if self.message_load_in_flight {
+            self.message_reload_pending = true;
+            self.status = format!("Loading messages for {key}...");
+            return;
+        }
+        self.enqueue_message_load(session, key);
+    }
+
+    fn enqueue_message_load(&mut self, session: SessionMeta, key: String) {
+        self.message_request = self.message_request.saturating_add(1);
+        if self.enqueue(DataCommand::LoadMessages {
+            request_id: self.message_request,
+            targets: self.targets.clone(),
+            session,
+        }) {
+            self.message_load_in_flight = true;
+            self.status = format!("Loading messages for {key}...");
         }
     }
 
@@ -903,6 +1293,38 @@ impl App {
         Ok(())
     }
 
+    pub fn delete_target_async(&mut self) {
+        if self.data_sender.is_none() {
+            if let Err(error) = self.delete_target() {
+                self.status = format!("Failed to delete target: {error}");
+            }
+            return;
+        }
+        if self.target_selected < self.config.remotes.len() {
+            self.config.remotes.remove(self.target_selected);
+            self.target_selected = self
+                .target_selected
+                .min(self.config.remotes.len().saturating_sub(1));
+            self.config_request = self.config_request.saturating_add(1);
+            if self.enqueue(DataCommand::SaveConfig {
+                request_id: self.config_request,
+                config: self.config.clone(),
+            }) {
+                self.status = "Saving target configuration...".to_string();
+            } else {
+                match config::save_config(&self.config) {
+                    Ok(()) => {
+                        self.status = "Target configuration saved".to_string();
+                        self.refresh_async();
+                    }
+                    Err(error) => {
+                        self.status = format!("Failed to save target configuration: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     pub fn save_target_form(&mut self) -> Result<()> {
         if self.target_form.name.as_str().trim().is_empty()
             || self.target_form.ssh_target.as_str().trim().is_empty()
@@ -927,6 +1349,156 @@ impl App {
         self.mode = Mode::Targets;
         self.refresh();
         Ok(())
+    }
+
+    pub fn save_target_form_async(&mut self) {
+        if self.data_sender.is_none() {
+            if let Err(error) = self.save_target_form() {
+                self.status = format!("Failed to save target: {error}");
+            }
+            return;
+        }
+        if self.target_form.name.as_str().trim().is_empty()
+            || self.target_form.ssh_target.as_str().trim().is_empty()
+        {
+            self.status = "Target name and SSH target are required".to_string();
+            return;
+        }
+        let target = RemoteTargetConfig {
+            name: self.target_form.name.as_str().trim().to_string(),
+            ssh_target: self.target_form.ssh_target.as_str().trim().to_string(),
+            enabled_providers: ProviderId::ALL.to_vec(),
+            path_overrides: self.target_form.path_overrides_map(),
+        };
+        if let Some(index) = self.target_form.editing_index {
+            if let Some(slot) = self.config.remotes.get_mut(index) {
+                *slot = target;
+            }
+        } else {
+            self.config.remotes.push(target);
+        }
+        self.mode = Mode::Targets;
+        self.config_request = self.config_request.saturating_add(1);
+        if self.enqueue(DataCommand::SaveConfig {
+            request_id: self.config_request,
+            config: self.config.clone(),
+        }) {
+            self.status = "Saving target configuration...".to_string();
+        } else {
+            match config::save_config(&self.config) {
+                Ok(()) => {
+                    self.status = "Target configuration saved".to_string();
+                    self.refresh_async();
+                }
+                Err(error) => {
+                    self.status = format!("Failed to save target configuration: {error}");
+                }
+            }
+        }
+    }
+
+    pub fn apply_data_event(&mut self, event: DataEvent) {
+        match event {
+            DataEvent::LocalScanFinished {
+                generation,
+                target,
+                sessions,
+            } => {
+                if generation != self.remote_scan.generation {
+                    return;
+                }
+                self.replace_target(target);
+                self.sessions
+                    .retain(|session| session.target_id.as_str() != "local");
+                self.sessions.extend(sessions);
+                self.remote_scan.pending = self.remote_scan.pending.saturating_sub(1);
+                self.sort_and_clamp_after_scan();
+                self.request_selected_messages_async();
+                self.status = self.remote_scan_status();
+            }
+            DataEvent::RemoteScan(event) => {
+                if remote_scan_event_generation(&event) != self.remote_scan.generation {
+                    return;
+                }
+                let mut status = None;
+                self.apply_scan_event(event, &mut status);
+                self.sort_and_clamp_after_scan();
+                self.status = status.unwrap_or_else(|| self.remote_scan_status());
+                if self.messages.is_empty() {
+                    self.request_selected_messages_async();
+                }
+            }
+            DataEvent::MessagesLoaded {
+                request_id,
+                key,
+                result,
+            } => {
+                if request_id != self.message_request {
+                    return;
+                }
+                self.message_load_in_flight = false;
+                if self.selected_key().as_deref() == Some(&key) {
+                    match result {
+                        Ok(messages) => {
+                            self.messages = messages;
+                            self.reset_details_scroll();
+                            self.status = "Messages loaded".to_string();
+                        }
+                        Err(error) => {
+                            self.messages.clear();
+                            self.reset_details_scroll();
+                            self.status = format!("Failed to load messages: {error}");
+                        }
+                    }
+                }
+                if self.message_reload_pending {
+                    self.message_reload_pending = false;
+                    self.request_selected_messages_async();
+                }
+            }
+            DataEvent::CleanupFinished {
+                request_id,
+                candidates,
+                load_errors,
+            } => {
+                if request_id != self.cleanup_request {
+                    return;
+                }
+                self.apply_cleanup_result(candidates, load_errors);
+            }
+            DataEvent::DeleteFinished {
+                request_id,
+                outcomes,
+            } => {
+                if request_id != self.delete_request {
+                    return;
+                }
+                self.apply_delete_result(outcomes);
+            }
+            DataEvent::ExportFinished { request_id, result } => {
+                if request_id != self.export_request {
+                    return;
+                }
+                self.status = match result {
+                    Ok(path) => format!("Exported {path}"),
+                    Err(error) => format!("Export failed: {error}"),
+                };
+            }
+            DataEvent::ConfigSaved { request_id, result } => {
+                if request_id != self.config_request {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.status = "Target configuration saved".to_string();
+                        self.refresh_async();
+                    }
+                    Err(error) => {
+                        self.status = format!("Failed to save target configuration: {error}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -988,7 +1560,7 @@ fn delete_preview_item(session: &SessionMeta) -> DeletePreviewItem {
     delete_preview_item_with_reason(session, None)
 }
 
-fn delete_preview_item_with_reason(
+pub(crate) fn delete_preview_item_with_reason(
     session: &SessionMeta,
     reason: Option<String>,
 ) -> DeletePreviewItem {
@@ -1019,7 +1591,7 @@ fn quote_shell_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn export_dir() -> PathBuf {
+pub(crate) fn export_dir() -> PathBuf {
     dirs::download_dir()
         .unwrap_or_else(|| {
             config::config_path()
@@ -1030,7 +1602,7 @@ fn export_dir() -> PathBuf {
         .join("agent-session-manager")
 }
 
-fn sanitize_file_stem(value: &str) -> String {
+pub(crate) fn sanitize_file_stem(value: &str) -> String {
     let mut sanitized = value
         .chars()
         .map(|ch| {
@@ -1049,7 +1621,7 @@ fn sanitize_file_stem(value: &str) -> String {
     }
 }
 
-fn render_markdown_export(session: &SessionMeta, messages: &[SessionMessage]) -> String {
+pub(crate) fn render_markdown_export(session: &SessionMeta, messages: &[SessionMessage]) -> String {
     let title = session
         .title
         .as_deref()
@@ -1086,6 +1658,16 @@ fn remote_provider_count(remote: &RemoteTargetConfig) -> usize {
         ProviderId::ALL.len()
     } else {
         remote.enabled_providers.len()
+    }
+}
+
+fn remote_scan_event_generation(event: &RemoteScanEvent) -> u64 {
+    match event {
+        RemoteScanEvent::Started { generation, .. }
+        | RemoteScanEvent::Connected { generation, .. }
+        | RemoteScanEvent::ProviderStarted { generation, .. }
+        | RemoteScanEvent::ProviderFinished { generation, .. }
+        | RemoteScanEvent::Failed { generation, .. } => *generation,
     }
 }
 
@@ -1164,6 +1746,14 @@ mod tests {
             should_quit: false,
             target_form: TargetForm::new(),
             remote_scan: RemoteScanState::default(),
+            message_request: 0,
+            message_load_in_flight: false,
+            message_reload_pending: false,
+            cleanup_request: 0,
+            delete_request: 0,
+            export_request: 0,
+            config_request: 0,
+            data_sender: None,
         }
     }
 
@@ -1526,5 +2116,217 @@ mod tests {
         assert_eq!(app.targets[1].id, "remote:box");
         assert_eq!(app.targets[1].name, "box (failed)");
         assert_eq!(status.as_deref(), Some("Remote box failed: timeout"));
+    }
+
+    #[test]
+    fn async_message_result_ignores_stale_request() {
+        let temp = tempdir().expect("tempdir");
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let mut app = cleanup_test_app(
+            session(SessionSource::File {
+                path: "missing-0.jsonl".to_string(),
+            }),
+            store,
+        );
+        app.message_request = 2;
+
+        app.apply_data_event(DataEvent::MessagesLoaded {
+            request_id: 1,
+            key: "local:codex:session-1".to_string(),
+            result: Ok(vec![SessionMessage {
+                role: "user".to_string(),
+                content: "stale".to_string(),
+                ts: None,
+            }]),
+        });
+
+        assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn async_message_loads_coalesce_while_request_is_in_flight() {
+        let temp = tempdir().expect("tempdir");
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let mut first = session(SessionSource::File {
+            path: "first.jsonl".to_string(),
+        });
+        first.session_id = "first".to_string();
+        let mut second = first.clone();
+        second.session_id = "second".to_string();
+        second.title = Some("Second".to_string());
+        second.source = SessionSource::File {
+            path: "second.jsonl".to_string(),
+        };
+        let mut app = cleanup_test_app(first, store);
+        app.sessions.push(second);
+        let first_key = session_key(&app.sessions[0]);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        app.data_sender = Some(sender);
+
+        app.request_selected_messages_async();
+        app.move_selection_async(1);
+
+        assert!(app.message_load_in_flight);
+        assert!(app.message_reload_pending);
+        match receiver.try_recv().expect("first load command") {
+            DataCommand::LoadMessages {
+                request_id,
+                session,
+                ..
+            } => {
+                assert_eq!(request_id, 1);
+                assert_eq!(session.session_id, "first");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(receiver.try_recv().is_err());
+
+        app.apply_data_event(DataEvent::MessagesLoaded {
+            request_id: 1,
+            key: first_key,
+            result: Ok(vec![SessionMessage {
+                role: "user".to_string(),
+                content: "stale selection".to_string(),
+                ts: None,
+            }]),
+        });
+
+        assert!(app.messages.is_empty());
+        assert!(app.message_load_in_flight);
+        assert!(!app.message_reload_pending);
+        match receiver.try_recv().expect("coalesced load command") {
+            DataCommand::LoadMessages {
+                request_id,
+                session,
+                ..
+            } => {
+                assert_eq!(request_id, 2);
+                assert_eq!(session.session_id, "second");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn async_local_scan_ignores_stale_generation() {
+        let temp = tempdir().expect("tempdir");
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let mut app = cleanup_test_app(
+            session(SessionSource::File {
+                path: "local.jsonl".to_string(),
+            }),
+            store,
+        );
+        app.remote_scan.generation = 9;
+        app.remote_scan.pending = 1;
+
+        let mut stale_session = session(SessionSource::File {
+            path: "stale.jsonl".to_string(),
+        });
+        stale_session.session_id = "stale".to_string();
+
+        app.apply_data_event(DataEvent::LocalScanFinished {
+            generation: 8,
+            target: TargetRuntime::local(),
+            sessions: vec![stale_session],
+        });
+
+        assert_eq!(app.remote_scan.pending, 1);
+        assert!(
+            !app.sessions
+                .iter()
+                .any(|session| session.session_id == "stale")
+        );
+    }
+
+    #[test]
+    fn async_remote_scan_ignores_stale_generation_without_side_effects() {
+        let temp = tempdir().expect("tempdir");
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let mut app = cleanup_test_app(
+            session(SessionSource::File {
+                path: "local.jsonl".to_string(),
+            }),
+            store,
+        );
+        app.remote_scan.generation = 3;
+        app.remote_scan.pending = 1;
+        app.message_request = 7;
+        app.status = "current status".to_string();
+
+        app.apply_data_event(DataEvent::RemoteScan(RemoteScanEvent::Started {
+            generation: 2,
+            target_id: "remote:old".to_string(),
+            target_name: "old".to_string(),
+        }));
+
+        assert_eq!(app.remote_scan.pending, 1);
+        assert!(app.remote_scan.scanning.is_empty());
+        assert_eq!(app.message_request, 7);
+        assert_eq!(app.status, "current status");
+    }
+
+    #[test]
+    fn enqueue_reports_full_background_queue() {
+        let temp = tempdir().expect("tempdir");
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let mut app = cleanup_test_app(
+            session(SessionSource::File {
+                path: "local.jsonl".to_string(),
+            }),
+            store,
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send(DataCommand::Shutdown)
+            .expect("seed full channel");
+        app.data_sender = Some(sender);
+
+        assert!(!app.enqueue(DataCommand::Shutdown));
+        assert_eq!(app.status, "Background queue is full; try again shortly");
+    }
+
+    #[test]
+    fn start_async_refresh_enqueues_single_generation() {
+        let mut app = App::bootstrap(AppConfig::default());
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        app.attach_data_sender(sender);
+
+        app.start_async_refresh();
+
+        assert_eq!(app.remote_scan.generation, 1);
+        match receiver.try_recv().expect("refresh command") {
+            DataCommand::Refresh { generation, .. } => assert_eq!(generation, 1),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_delete_async_keeps_preview_when_queue_is_full() {
+        let temp = tempdir().expect("tempdir");
+        let store = Store::Local(LocalStore::new(temp.path().to_path_buf()));
+        let mut app = cleanup_test_app(
+            session(SessionSource::File {
+                path: "local.jsonl".to_string(),
+            }),
+            store,
+        );
+        let key = session_key(&app.sessions[0]);
+        app.selected_for_delete.insert(key);
+        app.delete_preview
+            .push(delete_preview_item(&app.sessions[0]));
+        app.mode = Mode::ConfirmDelete;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send(DataCommand::Shutdown)
+            .expect("seed full channel");
+        app.data_sender = Some(sender);
+
+        app.confirm_delete_async();
+
+        assert_eq!(app.mode, Mode::ConfirmDelete);
+        assert_eq!(app.delete_preview.len(), 1);
+        assert_eq!(app.status, "Background queue is full; try again shortly");
     }
 }

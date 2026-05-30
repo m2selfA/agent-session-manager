@@ -31,6 +31,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Use Strawberry Perl
+        if: runner.os == 'Windows'
+        run: echo OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl >> $env:GITHUB_ENV
+
       - name: Build (CentOS 7)
         if: matrix.centos7 == true
         run: |
@@ -38,7 +42,7 @@ jobs:
             set -e
             sed -i "s/mirrorlist=/#mirrorlist=/g" /etc/yum.repos.d/CentOS-*.repo
             sed -i "s|#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g" /etc/yum.repos.d/CentOS-*.repo
-            yum install -y curl gcc make
+            yum install -y curl gcc make perl
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
             source "$HOME/.cargo/env"
             cargo build --release --target ${{ matrix.target }}

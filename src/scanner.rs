@@ -141,6 +141,7 @@ pub fn load_messages_for_cleanup(
         SessionSource::SQLite {
             db_path,
             session_id,
+            ..
         } => cache.load_sqlite(
             &target.store,
             &target.id,
@@ -281,6 +282,7 @@ mod tests {
             source: SessionSource::SQLite {
                 db_path: db_path.to_string(),
                 session_id: session_id.to_string(),
+                transcript_path: None,
             },
             resume_command: None,
         }

@@ -130,9 +130,18 @@ pub struct SessionMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionSource {
-    File { path: String },
-    Directory { path: String },
-    SQLite { db_path: String, session_id: String },
+    File {
+        path: String,
+    },
+    Directory {
+        path: String,
+    },
+    SQLite {
+        db_path: String,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript_path: Option<String>,
+    },
 }
 
 impl SessionSource {
@@ -197,24 +206,11 @@ pub enum RemoteOs {
     Windows,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum RemoteTextTransport {
-    #[default]
-    Plain,
-    GzipRaw,
-    WindowsGzipBase64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteInfo {
     pub os: RemoteOs,
     pub home: String,
-    #[serde(default)]
-    pub text_transport: RemoteTextTransport,
-    #[serde(default)]
-    pub tar_available: bool,
     #[serde(default)]
     pub find_available: bool,
 }

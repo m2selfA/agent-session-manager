@@ -1,6 +1,8 @@
 mod app;
 mod cleanup;
 mod config;
+mod data;
+mod events;
 mod keymap;
 mod models;
 mod providers;
@@ -12,7 +14,8 @@ mod utils;
 
 use color_eyre::eyre::Result;
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     color_eyre::install()?;
-    tui::run()
+    tui::run().await
 }

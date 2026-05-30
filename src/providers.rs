@@ -32,10 +32,15 @@ impl ScanContext<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        if overrides.is_empty() {
+        let roots = if overrides.is_empty() {
             default_provider_roots(self.store, provider_id)
         } else {
             overrides
+        };
+        if provider_id == ProviderId::Claude {
+            claude::expand_roots(self.store, &roots)
+        } else {
+            roots
         }
     }
 }
@@ -43,7 +48,11 @@ impl ScanContext<'_> {
 pub fn default_provider_roots(store: &Store, provider_id: ProviderId) -> Vec<String> {
     match provider_id {
         ProviderId::Codex => vec![store.root_for(&[".codex"])],
-        ProviderId::Claude => vec![store.root_for(&[".claude", "projects"])],
+        ProviderId::Claude => vec![
+            store.root_for(&[".claude", "projects"]),
+            store.root_for(&[".claude", "transcripts"]),
+            store.root_for(&[".claude", "sessions"]),
+        ],
         ProviderId::Gemini => vec![store.root_for(&[".gemini", "tmp"])],
         ProviderId::OpenCode => vec![opencode::opencode_storage_dir(store)],
         ProviderId::OpenClaw => vec![store.root_for(&[".openclaw", "agents"])],
@@ -121,7 +130,7 @@ fn expect_file_source(source: &SessionSource) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RemoteInfo, RemoteOs, RemoteTextTransport};
+    use crate::models::{RemoteInfo, RemoteOs};
     use crate::storage::remote_store_for_test;
 
     #[test]
@@ -129,14 +138,16 @@ mod tests {
         let store = remote_store_for_test(RemoteInfo {
             os: RemoteOs::Windows,
             home: "/C:/Users/inter".to_string(),
-            text_transport: RemoteTextTransport::WindowsGzipBase64,
-            tar_available: false,
             find_available: false,
         });
 
         assert_eq!(
             default_provider_roots(&store, ProviderId::Claude),
-            vec!["/C:/Users/inter/.claude/projects"]
+            vec![
+                "/C:/Users/inter/.claude/projects",
+                "/C:/Users/inter/.claude/transcripts",
+                "/C:/Users/inter/.claude/sessions",
+            ]
         );
         assert_eq!(
             default_provider_roots(&store, ProviderId::Codex),

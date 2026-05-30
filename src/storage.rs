@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use color_eyre::eyre::{Context, Result, bail};
 use uuid::Uuid;
 
 use crate::models::RemoteInfo;
 use crate::remote::{RemoteClient, join_remote_path, remote_home_for_paths};
+
+const TRANSCRIPT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
 pub enum Store {
@@ -79,6 +82,20 @@ impl Store {
         match self {
             Store::Local(store) => store.download_to_temp(path),
             Store::Remote(store) => store.download_to_temp(path),
+        }
+    }
+
+    pub fn with_transcript_path<T>(
+        &self,
+        path: &str,
+        read: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Store::Local(_) => read(Path::new(path)),
+            Store::Remote(store) => {
+                let temp = store.download_transcript_to_temp(path)?;
+                read(temp.path())
+            }
         }
     }
 
@@ -257,6 +274,14 @@ impl RemoteStore {
         self.download_to_closed_temp(path, "Failed to create temp file")
     }
 
+    fn download_transcript_to_temp(&self, path: &str) -> Result<tempfile::NamedTempFile> {
+        self.download_to_closed_temp_with_timeout(
+            path,
+            "Failed to create transcript temp file",
+            TRANSCRIPT_DOWNLOAD_TIMEOUT,
+        )
+    }
+
     fn remove_file(&self, path: &str) -> Result<()> {
         self.client.remove_file(path)
     }
@@ -299,12 +324,35 @@ impl RemoteStore {
         path: &str,
         create_error: &'static str,
     ) -> Result<tempfile::NamedTempFile> {
+        self.download_to_closed_temp_with_optional_timeout(path, create_error, None)
+    }
+
+    fn download_to_closed_temp_with_timeout(
+        &self,
+        path: &str,
+        create_error: &'static str,
+        timeout: Duration,
+    ) -> Result<tempfile::NamedTempFile> {
+        self.download_to_closed_temp_with_optional_timeout(path, create_error, Some(timeout))
+    }
+
+    fn download_to_closed_temp_with_optional_timeout(
+        &self,
+        path: &str,
+        create_error: &'static str,
+        timeout: Option<Duration>,
+    ) -> Result<tempfile::NamedTempFile> {
         let temp_path = tempfile::NamedTempFile::new()
             .context(create_error)?
             .into_temp_path();
         let local_path = temp_path.to_path_buf();
         let _ = fs::remove_file(&local_path);
-        self.client.download(path, &local_path)?;
+        if let Some(timeout) = timeout {
+            self.client
+                .download_with_timeout(path, &local_path, timeout)?;
+        } else {
+            self.client.download(path, &local_path)?;
+        }
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -329,15 +377,13 @@ pub(crate) fn remote_store_for_test(info: RemoteInfo) -> Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RemoteOs, RemoteTextTransport};
+    use crate::models::RemoteOs;
 
     #[test]
     fn windows_remote_store_uses_sftp_native_paths_for_scanning() {
         let store = remote_store_for_test(RemoteInfo {
             os: RemoteOs::Windows,
             home: "/C:/Users/alice".to_string(),
-            text_transport: RemoteTextTransport::WindowsGzipBase64,
-            tar_available: false,
             find_available: false,
         });
 

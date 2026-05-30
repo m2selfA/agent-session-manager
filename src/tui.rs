@@ -1,8 +1,7 @@
 use std::io;
-use std::time::Duration;
 
 use color_eyre::eyre::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -15,6 +14,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::app::{App, Mode, session_key};
+use crate::data::{self, DataCommand};
+use crate::events::{EventHandler, TerminalEvent};
 use crate::keymap::{
     TextInput, is_cancel_key, is_control_char, is_details_page_down_key, is_details_page_up_key,
     is_next_details_message_key, is_next_field_key, is_next_list_key, is_next_search_result_key,
@@ -23,15 +24,21 @@ use crate::keymap::{
 };
 use crate::models::{ProviderId, SessionMessage};
 
-pub fn run() -> Result<()> {
+pub async fn run() -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let mut app = App::load()?;
+    let config = crate::config::load_config()?;
+    let (data_sender, mut data_receiver) = data::spawn_worker();
+    let mut events = EventHandler::new();
+    let mut app = App::bootstrap(config);
+    app.attach_data_sender(data_sender.clone());
+    app.start_async_refresh();
 
-    let result = run_loop(&mut terminal, &mut app);
+    let result = run_loop(&mut terminal, &mut app, &mut events, &mut data_receiver).await;
+    let _ = data_sender.try_send(DataCommand::Shutdown);
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -39,15 +46,35 @@ pub fn run() -> Result<()> {
     result
 }
 
-fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+async fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    events: &mut EventHandler,
+    data_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<crate::data::DataEvent>,
+) -> Result<()> {
+    terminal.draw(|frame| draw(frame, app))?;
     while !app.should_quit {
-        app.drain_scan_events();
-        terminal.draw(|frame| draw(frame, app))?;
-        if event::poll(Duration::from_millis(200))?
-            && let Event::Key(key) = event::read()?
-            && should_dispatch_key(&key)
-        {
-            handle_key(app, key)?;
+        tokio::select! {
+            Some(event) = events.next() => {
+                match event {
+                    TerminalEvent::Crossterm(Event::Key(key)) if should_dispatch_key(&key) => {
+                        handle_key(app, key)?;
+                        terminal.draw(|frame| draw(frame, app))?;
+                    }
+                    TerminalEvent::Crossterm(Event::Resize(_, _)) => {
+                        terminal.draw(|frame| draw(frame, app))?;
+                    }
+                    TerminalEvent::Crossterm(_) => {}
+                }
+            }
+            Some(data_event) = data_receiver.recv() => {
+                app.apply_data_event(data_event);
+                while let Ok(data_event) = data_receiver.try_recv() {
+                    app.apply_data_event(data_event);
+                }
+                terminal.draw(|frame| draw(frame, app))?;
+            }
+            else => break,
         }
     }
     Ok(())
@@ -72,9 +99,9 @@ fn handle_session_key(app: &mut App, key: KeyEvent) -> Result<()> {
     if is_plain_char(&key, 'q') || is_control_char(&key, 'c') {
         app.should_quit = true;
     } else if is_next_list_key(&key) {
-        app.move_selection(1);
+        app.move_selection_async(1);
     } else if is_prev_list_key(&key) {
-        app.move_selection(-1);
+        app.move_selection_async(-1);
     } else if is_details_page_down_key(&key) {
         app.page_details_down();
     } else if is_details_page_up_key(&key) {
@@ -91,17 +118,17 @@ fn handle_session_key(app: &mut App, key: KeyEvent) -> Result<()> {
         app.previous_mode = app.mode;
         app.mode = Mode::Search;
     } else if is_plain_char(&key, 'r') {
-        app.refresh();
+        app.refresh_async();
     } else if is_plain_char(&key, 'p') {
-        app.cycle_provider();
+        app.cycle_provider_async();
     } else if is_plain_char(&key, 'T') {
-        app.cycle_target();
+        app.cycle_target_async();
     } else if is_plain_char(&key, ' ') {
         app.toggle_selected_for_delete();
     } else if is_plain_char(&key, 'd') {
         app.begin_delete();
     } else if is_plain_char(&key, 'c') {
-        app.begin_small_session_cleanup();
+        app.begin_small_session_cleanup_async();
     } else if is_plain_char(&key, 's') {
         app.toggle_details_compact();
     } else if is_plain_char(&key, 'w') {
@@ -113,13 +140,11 @@ fn handle_session_key(app: &mut App, key: KeyEvent) -> Result<()> {
     } else if is_plain_char(&key, 'R') {
         app.open_resume();
     } else if is_plain_char(&key, 'E') {
-        if let Err(error) = app.export_selected_markdown() {
-            app.status = format!("Export failed: {error}");
-        }
+        app.export_selected_markdown_async();
     } else if is_plain_char(&key, 't') {
         app.open_targets();
     } else if key.code == KeyCode::Enter {
-        app.load_selected_messages();
+        app.request_selected_messages_async();
     }
     Ok(())
 }
@@ -129,24 +154,24 @@ fn handle_search_key(app: &mut App, key: KeyEvent) -> Result<()> {
         app.search.clear();
         app.mode = Mode::Sessions;
         app.selected = 0;
-        app.load_selected_messages();
+        app.request_selected_messages_async();
     } else if key.code == KeyCode::Enter {
         app.mode = Mode::Sessions;
-        app.load_selected_messages();
+        app.request_selected_messages_async();
     } else if app.search.edit(key) {
         app.selected = 0;
-        app.load_selected_messages();
+        app.request_selected_messages_async();
     } else if is_next_search_result_key(&key) {
-        app.move_selection(1);
+        app.move_selection_async(1);
     } else if is_prev_search_result_key(&key) {
-        app.move_selection(-1);
+        app.move_selection_async(-1);
     }
     Ok(())
 }
 
 fn handle_confirm_key(app: &mut App, key: KeyEvent) -> Result<()> {
     if is_plain_char(&key, 'y') || is_plain_char(&key, 'Y') {
-        app.confirm_delete();
+        app.confirm_delete_async();
     } else if is_cancel_key(&key) || is_plain_char(&key, 'n') || is_plain_char(&key, 'N') {
         app.cancel_delete();
     }
@@ -175,7 +200,7 @@ fn handle_targets_key(app: &mut App, key: KeyEvent) -> Result<()> {
     } else if is_plain_char(&key, 'e') || key.code == KeyCode::Enter {
         app.edit_target();
     } else if is_plain_char(&key, 'd') {
-        app.delete_target()?;
+        app.delete_target_async();
     }
     Ok(())
 }
@@ -184,7 +209,7 @@ fn handle_target_edit_key(app: &mut App, key: KeyEvent) -> Result<()> {
     if is_cancel_key(&key) {
         app.mode = Mode::Targets;
     } else if key.code == KeyCode::Enter {
-        app.save_target_form()?;
+        app.save_target_form_async();
     } else if is_next_field_key(&key) {
         app.target_form.field = (app.target_form.field + 1) % app.target_form.field_count();
     } else if is_prev_field_key(&key) {
@@ -1081,6 +1106,14 @@ mod tests {
             should_quit: false,
             target_form: TargetForm::new(),
             remote_scan: RemoteScanState::default(),
+            message_request: 0,
+            message_load_in_flight: false,
+            message_reload_pending: false,
+            cleanup_request: 0,
+            delete_request: 0,
+            export_request: 0,
+            config_request: 0,
+            data_sender: None,
         }
     }
 
